@@ -1,0 +1,62 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>Number Guess</title>
+  <style>
+    body {
+      font-family: system-ui, sans-serif;
+      background: #111;
+      color: #fff;
+      display: grid;
+      place-items: center;
+      min-height: 100vh;
+      margin: 0;
+    }
+    .box {
+      text-align: center;
+      padding: 2rem;
+      border: 1px solid #333;
+      border-radius: 10px;
+      background: #1c1c1c;
+    }
+    input, button {
+      font-size: 1rem;
+      padding: 0.5rem 0.8rem;
+      margin: 0.3rem;
+    }
+  </style>
+</head>
+<body>
+  <div class="box">
+    <h1>Guess 1–100</h1>
+    <input id="guess" type="number" min="1" max="100" />
+    <button onclick="check()">Guess</button>
+    <button onclick="reset()">Reset</button>
+    <p id="msg">Pick a number.</p>
+    <p id="tries">Tries: 0</p>
+  </div>
+  <script>
+    let target = Math.floor(Math.random() * 100) + 1;
+    let tries = 0;
+
+    function check() {
+      const val = Number(document.getElementById("guess").value);
+      const msg = document.getElementById("msg");
+      if (!val || val < 1 || val > 100) return (msg.textContent = "Enter 1–100.");
+      tries++;
+      document.getElementById("tries").textContent = "Tries: " + tries;
+      if (val === target) msg.textContent = "Got it in " + tries + " tries!";
+      else msg.textContent = val < target ? "Too low." : "Too high.";
+    }
+
+    function reset() {
+      target = Math.floor(Math.random() * 100) + 1;
+      tries = 0;
+      document.getElementById("guess").value = "";
+      document.getElementById("msg").textContent = "Pick a number.";
+      document.getElementById("tries").textContent = "Tries: 0";
+    }
+  </script>
+</body>
+</html>

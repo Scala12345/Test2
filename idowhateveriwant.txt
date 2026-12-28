@@ -1,0 +1,1 @@
+This is a trial run to see if i can make files and commit them to the staging area, then i want to connect my git to github.

@@ -1,1 +1,3 @@
-"Hello GIT!!"
+"Hello GIT!!
+
+This is a test to see how to edit my files and see the difference in git diff and git diff--staged.
