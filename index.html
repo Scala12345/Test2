@@ -1,62 +1,358 @@
 <!DOCTYPE html>
 <html lang="en">
 <head>
-  <meta charset="UTF-8" />
-  <title>Number Guess</title>
-  <style>
-    body {
-      font-family: system-ui, sans-serif;
-      background: #111;
-      color: #fff;
-      display: grid;
-      place-items: center;
-      min-height: 100vh;
-      margin: 0;
-    }
-    .box {
-      text-align: center;
-      padding: 2rem;
-      border: 1px solid #333;
-      border-radius: 10px;
-      background: #1c1c1c;
-    }
-    input, button {
-      font-size: 1rem;
-      padding: 0.5rem 0.8rem;
-      margin: 0.3rem;
-    }
-  </style>
+<meta charset="UTF-8">
+<title>Last Extraction</title>
+<style>
+  body { margin:0; background:#000; display:flex; justify-content:center; align-items:center; height:100vh; }
+  canvas { width:min(100vw,160vh); aspect-ratio:16/10; cursor:crosshair; }
+</style>
 </head>
 <body>
-  <div class="box">
-    <h1>Guess 1–100</h1>
-    <input id="guess" type="number" min="1" max="100" />
-    <button onclick="check()">Guess</button>
-    <button onclick="reset()">Reset</button>
-    <p id="msg">Pick a number.</p>
-    <p id="tries">Tries: 0</p>
-  </div>
-  <script>
-    let target = Math.floor(Math.random() * 100) + 1;
-    let tries = 0;
+<canvas id="c" width="640" height="400"></canvas>
+<script>
+const cv = document.getElementById("c"), g = cv.getContext("2d");
+const W = 640, H = 400, FOV = 1.1, PROJ = (W/2) / Math.tan(FOV/2), RESCUE = 180;
+const MAP = [
+ "################","#..............#","#..##......##..#","#..#........#..#",
+ "#......##......#","#......##......#","#..............#","####..#..#..####",
+ "#.....#..#.....#","#..............#","#..##......##..#","#..##......##..#",
+ "#..............#","#.....####.....#","#..............#","################"];
+const wall = (x,y) => MAP[y|0]?.[x|0] !== ".";
 
-    function check() {
-      const val = Number(document.getElementById("guess").value);
-      const msg = document.getElementById("msg");
-      if (!val || val < 1 || val > 100) return (msg.textContent = "Enter 1–100.");
-      tries++;
-      document.getElementById("tries").textContent = "Tries: " + tries;
-      if (val === target) msg.textContent = "Got it in " + tries + " tries!";
-      else msg.textContent = val < target ? "Too low." : "Too high.";
-    }
+const GUNS = [
+ {name:"Pistol",  clip:12, res:Infinity, delay:.3,  dmg:34, pellets:1, spread:.01, reload:1,   kick:8},
+ {name:"Rifle",   clip:30, res:90,  delay:.1,  dmg:25, pellets:1, spread:.035, reload:1.6, kick:6, auto:true},
+ {name:"Shotgun", clip:6,  res:24,  delay:.8,  dmg:22, pellets:8, spread:.11,  reload:1.8, kick:22},
+ {name:"Rocket launcher", clip:1, res:4, delay:1, dmg:220, pellets:0, spread:0, reload:2, kick:30}];
 
-    function reset() {
-      target = Math.floor(Math.random() * 100) + 1;
-      tries = 0;
-      document.getElementById("guess").value = "";
-      document.getElementById("msg").textContent = "Pick a number.";
-      document.getElementById("tries").textContent = "Tries: 0";
+let p, guns, gun, zombies, shots, booms, items, blood, nades, time, kills, cool, loading, kick, hurt, flash, spawnT, flow, flowT;
+let state = "title", keys = {}, firing = false, zbuf = [];
+
+function reset() {
+  p = {x:8, y:9.5, a:-Math.PI/2, hp:100};
+  guns = GUNS.map(t => ({...t, ammo:t.clip}));
+  gun = 0; zombies = []; shots = []; booms = []; items = []; blood = [];
+  nades = 4; time = kills = cool = loading = kick = hurt = flash = flowT = 0; spawnT = 1;
+}
+
+// Sound made in code, so no audio files are needed
+let ac;
+function noise(len, vol, freq) {
+  if (!ac) return;
+  const b = ac.createBuffer(1, ac.sampleRate*len, ac.sampleRate), d = b.getChannelData(0);
+  for (let i=0;i<d.length;i++) d[i] = (Math.random()*2-1) * (1-i/d.length)**2;
+  const s = ac.createBufferSource(), f = ac.createBiquadFilter(), v = ac.createGain();
+  s.buffer = b; f.type = "lowpass"; f.frequency.value = freq; v.gain.value = vol;
+  s.connect(f).connect(v).connect(ac.destination); s.start();
+}
+
+// Zombie picture, drawn once and reused
+function makeZombie(shirt, skin) {
+  const c = document.createElement("canvas"); c.width = 64; c.height = 128;
+  const x = c.getContext("2d"), box = (col,a,b,w,h) => { x.fillStyle=col; x.fillRect(a,b,w,h); };
+  box("#232a33",18,78,11,50); box("#1b2129",35,78,11,46);
+  box(shirt,15,34,34,48); box(skin,3,38,12,40); box(skin,49,36,12,34);
+  box(skin,20,6,24,30); box("#1a120c",20,4,24,7);
+  box("#ff2a1a",25,16,5,4); box("#ff2a1a",35,16,5,4);
+  box("#200",26,27,13,6); box("#7a0b0b",28,32,6,22); box("#7a0b0b",38,56,8,14); box("#7a0b0b",4,70,10,8);
+  return c;
+}
+const LOOKS = [makeZombie("#4a5540","#7d9668"), makeZombie("#5c3b35","#93a07c"), makeZombie("#34343c","#6f8570")];
+
+// Distance to the nearest wall along an angle
+function cast(a) {
+  const dx = Math.cos(a), dy = Math.sin(a);
+  let mx = p.x|0, my = p.y|0;
+  const sx = dx<0?-1:1, sy = dy<0?-1:1, ddx = Math.abs(1/dx), ddy = Math.abs(1/dy);
+  let tx = (dx<0 ? p.x-mx : mx+1-p.x)*ddx, ty = (dy<0 ? p.y-my : my+1-p.y)*ddy, side = 0;
+  while (true) {
+    if (tx<ty) { tx+=ddx; mx+=sx; side=0; } else { ty+=ddy; my+=sy; side=1; }
+    if (wall(mx,my)) break;
+  }
+  const d = side ? ty-ddy : tx-ddx;
+  return {d, side, u: (side ? p.x+dx*d : p.y+dy*d) % 1};
+}
+
+function move(o, dx, dy) {
+  const r = .2;
+  if (!wall(o.x+dx+Math.sign(dx)*r, o.y)) o.x += dx;
+  if (!wall(o.x, o.y+dy+Math.sign(dy)*r)) o.y += dy;
+}
+
+// Path map so zombies can walk around walls to reach you
+function makeFlow() {
+  flow = MAP.map(r => Array(r.length).fill(999));
+  const q = [[p.x|0, p.y|0]]; flow[p.y|0][p.x|0] = 0;
+  for (const [x,y] of q)
+    for (const [a,b] of [[x+1,y],[x-1,y],[x,y+1],[x,y-1]])
+      if (!wall(a,b) && flow[b][a] === 999) { flow[b][a] = flow[y][x]+1; q.push([a,b]); }
+}
+
+function spawn() {
+  let x, y;
+  do { x = (Math.random()*14|0)+1.5; y = (Math.random()*14|0)+1.5; }
+  while (wall(x,y) || Math.hypot(x-p.x, y-p.y) < 6);
+  const big = time > 60 && Math.random() < .12;
+  zombies.push({x, y, hp: big?300:80, big, look: Math.random()*3|0,
+    speed: (big?.7:.9) + Math.random()*.5 + time/250, bite:0, flinch:0});
+}
+
+function damage(z, n) {
+  if (z.hp <= 0) return;
+  z.hp -= n; z.flinch = .1;
+  if (z.hp <= 0) {
+    kills++; noise(.3,.3,500);
+    if (Math.random() < .35) items.push({x:z.x, y:z.y, med: Math.random() < .3});
+  }
+}
+
+function explode(x, y, power) {
+  booms.push({x, y, t:0}); noise(1.2, 1, 350); kick = 25;
+  for (const z of zombies) {
+    const d = Math.hypot(z.x-x, z.y-y);
+    if (d < 2.5) damage(z, power*(1-d/3.5));
+  }
+  const d = Math.hypot(p.x-x, p.y-y);
+  if (d < 2) { p.hp -= 45*(1-d/2); hurt = .5; }
+}
+
+function reload() {
+  const w = guns[gun];
+  if (!loading && w.ammo < w.clip && w.res > 0) { loading = w.reload; noise(.15,.3,2500); }
+}
+
+function fire() {
+  const w = guns[gun];
+  if (cool > 0 || loading) return;
+  if (!w.ammo) { reload(); return; }
+  w.ammo--; cool = w.delay; kick = w.kick; flash = .06;
+  noise(gun===2?.45:.2, .6, gun===2?900:gun===3?600:1800);
+  if (gun === 3) shots.push({x:p.x, y:p.y, vx:Math.cos(p.a)*9, vy:Math.sin(p.a)*9, rocket:true, life:4});
+  for (let i=0;i<w.pellets;i++) {
+    const a = p.a + (Math.random()-.5)*2*w.spread, limit = cast(a).d;
+    let best = null, bd = limit;
+    for (const z of zombies) {
+      const dx = z.x-p.x, dy = z.y-p.y, along = dx*Math.cos(a)+dy*Math.sin(a);
+      const off = Math.abs(dy*Math.cos(a)-dx*Math.sin(a));
+      if (z.hp>0 && along>0 && along<bd && off<(z.big?.4:.27)) { best = z; bd = along; }
     }
-  </script>
+    if (best) {
+      damage(best, w.dmg);
+      for (let k=0;k<4;k++) blood.push({x:W/2+(Math.random()-.5)*30, y:H/2+(Math.random()-.5)*30,
+        vx:(Math.random()-.5)*200, vy:-Math.random()*150, t:.5});
+    }
+  }
+}
+
+function grenade() {
+  if (nades <= 0 || state !== "play") return;
+  nades--;
+  shots.push({x:p.x, y:p.y, vx:Math.cos(p.a)*6, vy:Math.sin(p.a)*6, life:1.2});
+}
+
+function update(dt) {
+  time += dt;
+  if (time >= RESCUE) return end("won");
+  cool = Math.max(0, cool-dt); kick *= .85; hurt -= dt; flash -= dt;
+  if (loading && (loading -= dt) <= 0) {
+    const w = guns[gun], n = Math.min(w.clip-w.ammo, w.res);
+    w.ammo += n; w.res -= n; loading = 0;
+  }
+  if (keys.ArrowLeft) p.a -= 2.5*dt;
+  if (keys.ArrowRight) p.a += 2.5*dt;
+  const f = (keys.KeyW||keys.ArrowUp?1:0) - (keys.KeyS||keys.ArrowDown?1:0);
+  const s = (keys.KeyD?1:0) - (keys.KeyA?1:0);
+  const sp = (keys.ShiftLeft?3.6:2.4)*dt / (f&&s?1.41:1);
+  move(p, (Math.cos(p.a)*f - Math.sin(p.a)*s)*sp, (Math.sin(p.a)*f + Math.cos(p.a)*s)*sp);
+  if (firing && guns[gun].auto) fire();
+
+  if ((flowT -= dt) <= 0) { makeFlow(); flowT = .3; }
+  if ((spawnT -= dt) <= 0 && zombies.length < 25) { spawn(); spawnT = Math.max(.6, 2.5 - time/80); }
+
+  for (const z of zombies) {
+    z.flinch -= dt; z.bite -= dt;
+    const d = Math.hypot(p.x-z.x, p.y-z.y);
+    if (d < .7) {
+      if (z.bite <= 0) { p.hp -= z.big?22:10; z.bite = 1; hurt = .4; noise(.25,.6,700); }
+      continue;
+    }
+    let tx = p.x, ty = p.y, best = flow[z.y|0][z.x|0];
+    if (best > 1) for (const [a,b] of [[1,0],[-1,0],[0,1],[0,-1]]) {
+      const cx = (z.x|0)+a, cy = (z.y|0)+b;
+      if (flow[cy][cx] < best) { best = flow[cy][cx]; tx = cx+.5; ty = cy+.5; }
+    }
+    const len = Math.hypot(tx-z.x, ty-z.y) || 1, v = z.speed*dt*(z.flinch>0?.3:1);
+    move(z, (tx-z.x)/len*v, (ty-z.y)/len*v);
+  }
+
+  for (const b of shots) {
+    b.life -= dt;
+    const nx = b.x+b.vx*dt, ny = b.y+b.vy*dt, hitWall = wall(nx,ny);
+    if (!hitWall) { b.x = nx; b.y = ny; }
+    else if (!b.rocket) { b.vx *= -.4; b.vy *= -.4; }
+    if (b.rocket && (hitWall || zombies.some(z => Math.hypot(z.x-b.x, z.y-b.y) < .4))) b.life = 0;
+    if (b.life <= 0) explode(b.x, b.y, b.rocket?220:180);
+  }
+  shots = shots.filter(b => b.life > 0);
+  zombies = zombies.filter(z => z.hp > 0);
+
+  items = items.filter(i => {
+    if (Math.hypot(i.x-p.x, i.y-p.y) > .6) return true;
+    if (i.med) p.hp = Math.min(100, p.hp+30);
+    else { guns[1].res += 30; guns[2].res += 8; guns[3].res += 1; nades++; }
+    noise(.1,.4,4000);
+    return false;
+  });
+  for (const b of booms) b.t += dt;
+  booms = booms.filter(b => b.t < .5);
+  for (const b of blood) { b.t -= dt; b.vy += 500*dt; b.x += b.vx*dt; b.y += b.vy*dt; }
+  blood = blood.filter(b => b.t > 0);
+  if (p.hp <= 0) end("dead");
+}
+
+function end(s) { state = s; firing = false; document.exitPointerLock(); }
+
+function rect(c,x,y,w,h) { g.fillStyle = c; g.fillRect(x,y,w,h); }
+function circle(c,x,y,r) { g.fillStyle = c; g.beginPath(); g.arc(x,y,r,0,7); g.fill(); }
+function text(t,x,y,size,c="#fff",align="center") {
+  g.fillStyle = c; g.font = "bold "+size+"px monospace"; g.textAlign = align; g.fillText(t,x,y);
+}
+
+// Where an object in the world appears on screen
+function project(o) {
+  const dx = o.x-p.x, dy = o.y-p.y;
+  const depth = dx*Math.cos(p.a)+dy*Math.sin(p.a), side = dy*Math.cos(p.a)-dx*Math.sin(p.a);
+  return depth > .2 ? {depth, x: W/2 + side/depth*PROJ, s: PROJ/depth} : null;
+}
+
+function drawWorld() {
+  const sky = g.createLinearGradient(0,0,0,H);
+  sky.addColorStop(0,"#05070f"); sky.addColorStop(.5,"#2a1a22");
+  sky.addColorStop(.5,"#0c0b0a"); sky.addColorStop(1,"#38322a");
+  rect(sky,0,0,W,H);
+  for (let x=0;x<W;x+=2) {
+    const a = p.a + Math.atan((x-W/2)/PROJ), r = cast(a), d = r.d*Math.cos(a-p.a);
+    const h = PROJ/d, y = (H-h)/2;
+    let light = Math.max(.08, 1-d/9) * (r.side?.7:1);
+    if (flash > 0) light = Math.min(1, light*1.6);
+    const mortar = r.u < .04 || Math.abs(r.u-.5) < .02;
+    const k = light*(mortar?.5:1);
+    rect(`rgb(${125*k},${72*k},${58*k})`, x, y, 2, h);
+    for (let j=1;j<5;j++) rect("rgba(0,0,0,.35)", x, y+h*j/5, 2, Math.max(1,h/60));
+    zbuf[x] = zbuf[x+1] = d;
+  }
+  const list = [
+    ...zombies.map(o => ({o, type:"z"})), ...items.map(o => ({o, type:"i"})),
+    ...shots.map(o => ({o, type:"s"})), ...booms.map(o => ({o, type:"b"}))]
+    .map(e => ({...e, v:project(e.o)})).filter(e => e.v).sort((a,b) => b.v.depth-a.v.depth);
+  for (const {o, type, v} of list) {
+    const {x, s, depth} = v, floor = H/2 + s/2;
+    if (type === "z") {
+      const h = s*(o.big?1.05:.8), w = h/2, img = LOOKS[o.look];
+      const sway = Math.sin(time*7 + o.look*2)*w*.05;
+      g.filter = o.flinch>0 ? "brightness(2.5)" : `brightness(${Math.max(.2, 1-depth/10)})`;
+      for (let i=Math.max(0,x-w/2|0); i<Math.min(W,x+w/2); i+=2) {
+        if (zbuf[i] > depth) g.drawImage(img, Math.min(62,Math.max(0,(i-x+w/2)/w*64)), 0, 2, 128, i+sway, floor-h, 2, h);
+      }
+      g.filter = "none";
+    } else if (zbuf[Math.max(0,Math.min(W-1,x|0))] > depth) {
+      if (type === "i") {
+        rect(o.med?"#eee":"#4c6b2f", x-s*.12, floor-s*.18, s*.24, s*.16);
+        text(o.med?"+":"A", x, floor-s*.06, s*.14, o.med?"#c00":"#ff0");
+      } else if (type === "s") {
+        circle(o.rocket?"#ffa320":"#3f5a2a", x, H/2 + (o.rocket?s*.08:s*.3), s*.07);
+      } else {
+        const r = s*(.3+o.t*1.6);
+        g.globalAlpha = 1-o.t*2;
+        circle("#ff5a00",x,H/2,r); circle("#ffd000",x,H/2,r*.6); circle("#fff",x,H/2,r*.25);
+        g.globalAlpha = 1;
+      }
+    }
+  }
+}
+
+function drawGun() {
+  const bob = (keys.KeyW||keys.KeyA||keys.KeyS||keys.KeyD) ? Math.sin(time*10)*6 : 0;
+  const x = W/2+70+bob, y = H - 100 + kick + Math.abs(bob) + (loading?60:0);
+  if (flash > 0 && gun !== 3) { circle("#ffb000",x-30,y-5,30); circle("#fff6c0",x-30,y-5,14); }
+  const len = [50,80,85,95][gun], thick = [18,20,26,44][gun];
+  g.fillStyle = gun===3 ? "#3d4a2c" : "#22252a";
+  g.beginPath(); g.moveTo(x-40,y); g.lineTo(x-40+thick,y-6);
+  g.lineTo(x+len,y+100); g.lineTo(x+len-thick*2,y+110); g.fill();
+  if (gun === 3) circle("#111",x-18,y-2,22);
+  if (gun === 2) rect("#6b3f1f",x-5,y+35,35,20);
+  if (gun === 1) rect("#111",x+15,y+55,18,50);
+  circle("#8a6248",x+len-25,y+85,24);
+}
+
+function draw() {
+  g.save();
+  g.translate(0, kick*.3);
+  drawWorld();
+  g.restore();
+  for (const b of blood) rect("#a00000", b.x, b.y, 4, 4);
+  drawGun();
+  if (hurt > 0) rect(`rgba(160,0,0,${Math.min(.6,hurt)})`,0,0,W,H);
+  rect("#0f0",W/2-1,H/2-8,2,5); rect("#0f0",W/2-1,H/2+3,2,5);
+  rect("#0f0",W/2-8,H/2-1,5,2); rect("#0f0",W/2+3,H/2-1,5,2);
+
+  const w = guns[gun], left = Math.max(0, Math.ceil(RESCUE-time));
+  rect("rgba(0,0,0,.6)",0,H-34,W,34);
+  text("HP "+Math.max(0,p.hp|0), 12, H-11, 18, p.hp<30?"#f44":"#6f6", "left");
+  text(`${gun+1} ${w.name}  ${loading?"reloading":w.ammo+"/"+(w.res===Infinity?"∞":w.res)}`, W/2, H-11, 16);
+  text("Grenades "+nades, W-12, H-11, 16, "#fff", "right");
+  text(`Rescue in ${left/60|0}:${String(left%60).padStart(2,"0")}`, W/2, 24, 18, "#ffd34d");
+  text("Kills "+kills, 12, 24, 16, "#fff", "left");
+  for (let y=0;y<16;y++) for (let x=0;x<16;x++) if (wall(x,y)) rect("#777",W-70+x*4,8+y*4,4,4);
+  for (const z of zombies) rect("#f33",W-72+z.x*4,6+z.y*4,4,4);
+  rect("#0ff",W-72+p.x*4,6+p.y*4,4,4);
+
+  if (state !== "play") {
+    rect("rgba(0,0,0,.75)",0,0,W,H);
+    const title = {title:"LAST EXTRACTION", pause:"PAUSED", dead:"YOU WERE OVERRUN", won:"THE CHOPPER IS HERE!"}[state];
+    text(title, W/2, 100, 36, state==="won"?"#6f6":"#e33");
+    ["Survive 3 minutes until rescue arrives.",
+     "WASD move   Shift run   Mouse or ←→ aim",
+     "Click shoot   R reload   G grenade",
+     "1 Pistol  2 Rifle  3 Shotgun  4 Rocket",
+     "Green crates: ammo. White crates: health."].forEach((t,i) => text(t, W/2, 160+i*28, 16));
+    text(state==="pause"?"Click to resume":"Click to play", W/2, 340, 22, "#ffd34d");
+  }
+}
+
+cv.addEventListener("mousedown", e => {
+  if (e.button !== 0) return;
+  ac ||= new AudioContext();
+  cv.requestPointerLock?.()?.catch?.(() => {});
+  if (state !== "play") { if (state !== "pause") reset(); state = "play"; return; }
+  firing = true; fire();
+});
+addEventListener("mouseup", () => firing = false);
+addEventListener("mousemove", e => { if (state==="play" && document.pointerLockElement) p.a += e.movementX*.0025; });
+document.addEventListener("pointerlockchange", () => {
+  if (!document.pointerLockElement && state==="play") { state = "pause"; firing = false; keys = {}; }
+});
+addEventListener("keydown", e => {
+  keys[e.code] = true;
+  if (e.code.startsWith("Arrow")) e.preventDefault();
+  if (state !== "play") return;
+  const n = ["Digit1","Digit2","Digit3","Digit4"].indexOf(e.code);
+  if (n >= 0 && n !== gun) { gun = n; loading = 0; cool = .3; }
+  if (e.code === "KeyR") reload();
+  if (e.code === "KeyG" && !e.repeat) grenade();
+});
+addEventListener("keyup", e => keys[e.code] = false);
+
+let last = performance.now();
+function loop(now) {
+  const dt = Math.min(.05, (now-last)/1000); last = now;
+  if (state === "play") update(dt);
+  draw();
+  requestAnimationFrame(loop);
+}
+reset();
+requestAnimationFrame(loop);
+</script>
 </body>
 </html>
